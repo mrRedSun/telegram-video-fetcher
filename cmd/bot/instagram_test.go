@@ -224,7 +224,7 @@ func TestUploadMixedAlbumMultipart(t *testing.T) {
 		{Kind: kindPhoto, Path: write("2.jpg", "jpeg-2"), Meta: videoMeta{Width: 1080, Height: 1080}},
 	}
 	a := &api{base: server.URL, client: server.Client()}
-	got, err := a.uploadAlbum(t.Context(), job{ChatID: 1, MessageID: 2}, items)
+	got, err := a.uploadAlbum(t.Context(), job{ChatID: 1, MessageID: 2}, items, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestUploadMixedAlbumMultipart(t *testing.T) {
 func TestUploadAlbumRejectsDocumentsAndMissingPhotoIDs(t *testing.T) {
 	a := &api{base: "http://127.0.0.1:1", client: http.DefaultClient}
 	items := []preparedMedia{{Kind: kindPhoto, Path: "x"}, {Kind: kindDocument, Path: "y"}}
-	if _, err := a.uploadAlbum(t.Context(), job{}, items); err == nil {
+	if _, err := a.uploadAlbum(t.Context(), job{}, items, ""); err == nil {
 		t.Fatal("document accepted in album")
 	}
 	if _, ok := sentFileID(sentMessage{Video: &tgFile{FileID: "v"}}, kindPhoto); ok {
@@ -278,7 +278,7 @@ func TestUploadOneUsesPhotoAndDocumentMethods(t *testing.T) {
 			t.Fatal(err)
 		}
 		a := &api{base: server.URL, client: server.Client()}
-		got, err := a.upload(t.Context(), job{ChatID: 1, MessageID: 2}, []preparedMedia{{Kind: tc.kind, Path: path}})
+		got, err := a.upload(t.Context(), job{ChatID: 1, MessageID: 2}, []preparedMedia{{Kind: tc.kind, Path: path}}, "")
 		server.Close()
 		if err != nil {
 			t.Fatal(err)
@@ -306,21 +306,21 @@ func TestSendCachedUsesStoredTypes(t *testing.T) {
 	defer server.Close()
 	a := &api{base: server.URL, client: server.Client()}
 
-	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindPhoto, "p"}}); err != nil {
+	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindPhoto, "p"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	got := <-requests
 	if got.path != "/sendPhoto" || got.payload["photo"] != "p" {
 		t.Fatalf("single photo: %#v", got)
 	}
-	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindDocument, "d"}}); err != nil {
+	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindDocument, "d"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	got = <-requests
 	if got.path != "/sendDocument" || got.payload["document"] != "d" {
 		t.Fatalf("single document: %#v", got)
 	}
-	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindPhoto, "p"}, {kindVideo, "v"}}); err != nil {
+	if err := a.sendCached(t.Context(), job{ChatID: 1, MessageID: 2}, []cachedMedia{{kindPhoto, "p"}, {kindVideo, "v"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	got = <-requests
@@ -345,10 +345,10 @@ func TestCachedMediaTypeRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	mixed := []cachedMedia{{kindPhoto, "p1"}, {kindVideo, "v2"}, {kindPhoto, "p3"}}
-	if err := c.putMedia("media-v5:a", mixed); err != nil {
+	if err := c.putMedia("media-v5:a", mixed, ""); err != nil {
 		t.Fatal(err)
 	}
-	got, err := c.getMedia("media-v5:a")
+	got, _, err := c.getMedia("media-v5:a")
 	if err != nil || len(got) != 3 || got[0] != mixed[0] || got[1] != mixed[1] || got[2] != mixed[2] {
 		t.Fatalf("mixed round trip: %#v, %v", got, err)
 	}
@@ -360,11 +360,11 @@ func TestCachedMediaTypeRoundTrip(t *testing.T) {
 	if err := c.put("media-v4:legacy-album", `["a","b"]`); err != nil {
 		t.Fatal(err)
 	}
-	got, err = c.getMedia("media-v4:legacy-one")
+	got, _, err = c.getMedia("media-v4:legacy-one")
 	if err != nil || len(got) != 1 || got[0] != (cachedMedia{kindVideo, "fid"}) {
 		t.Fatalf("legacy single: %#v, %v", got, err)
 	}
-	got, err = c.getMedia("media-v4:legacy-album")
+	got, _, err = c.getMedia("media-v4:legacy-album")
 	if err != nil || len(got) != 2 || got[1] != (cachedMedia{kindVideo, "b"}) {
 		t.Fatalf("legacy album: %#v, %v", got, err)
 	}
@@ -500,8 +500,8 @@ func TestProcessJobReplaysTypedInstagramCache(t *testing.T) {
 	if err := c.init(); err != nil {
 		t.Fatal(err)
 	}
-	// instagr.am and instagram.com share the canonical v5 key.
-	if err := c.putMedia("media-v5:https://www.instagram.com/p/ABC123/", []cachedMedia{{kindPhoto, "p"}, {kindVideo, "v"}}); err != nil {
+	// instagr.am and instagram.com share the canonical v6 key.
+	if err := c.putMedia("media-v6:https://www.instagram.com/p/ABC123/", []cachedMedia{{kindPhoto, "p"}, {kindVideo, "v"}}, ""); err != nil {
 		t.Fatal(err)
 	}
 	paths := make(chan string, 4)

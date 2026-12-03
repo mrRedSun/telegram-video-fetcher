@@ -15,6 +15,11 @@ A small Go Telegram bot that replies to messages containing video-page URLs. It 
   ratio > 20) is sent as a document instead, and a carousel containing such a
   photo is rejected. Reels and `/tv/` links stay video-only. Every other site
   is video-only.
+- Sends the post's text as the Telegram caption (on the first item of an
+  album): the Instagram/TikTok caption or tweet text, the title plus
+  description for YouTube, or the title where a site has no description (e.g.
+  Reddit). Placeholder titles are skipped, and captions longer than Telegram's
+  1024-character limit are shortened with `…`. Captions are plain text.
 - Marks uncached group and supergroup requests with a temporary `👀` reaction
   while processing, briefly changes it to `👍` after delivery, and also refreshes
   Telegram's native typing action as a fallback. It creates no progress message.
@@ -25,9 +30,11 @@ A small Go Telegram bot that replies to messages containing video-page URLs. It 
 - Uses two bounded workers and a 64-item queue, allowing two albums to be
   processed concurrently within the container's memory limit.
 - Stores only a BoltDB URL-to-`file_id` cache, including ordered file-ID lists
-  for albums. Entries containing photos or documents record each item's type;
-  video-only entries keep the original format. Instagram entries use a separate
-  `media-v5:` key namespace, so earlier cache entries remain valid. Downloads use a 768 MB RAM-backed temporary filesystem and are
+  for albums, plus the caption. Entries containing photos or documents record
+  each item's type; uncaptioned video-only entries keep the original format.
+  Entries use the `media-v6:` key namespace; earlier `media-v4:`/`media-v5:`
+  entries were stored without captions and are not reused, so previously cached
+  links are downloaded once more. Downloads use a 768 MB RAM-backed temporary filesystem and are
   removed after every attempt.
 - Access is unrestricted. Do not add the bot to groups where unrestricted downloading is undesirable.
 

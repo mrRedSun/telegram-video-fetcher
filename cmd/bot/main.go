@@ -192,10 +192,11 @@ func main() {
 		}
 		defer os.RemoveAll(dir)
 		source, instagram := instagramSource(probe)
-		items, err := download(ctx, dir, source, instagram && instagramAllowsPhotos(source))
+		items, caption, err := download(ctx, dir, source, instagram && instagramAllowsPhotos(source))
 		if err != nil {
 			panic(err)
 		}
+		slog.Info("probe caption", "caption", caption)
 		prepared, err := prepareMedia(ctx, items)
 		if err != nil {
 			panic(err)
@@ -351,14 +352,11 @@ func worker(ctx context.Context, cfg config, a *api, c *cache, jobs <-chan job) 
 func processJob(ctx context.Context, cfg config, a *api, c *cache, j job) {
 	source, instagram := instagramSource(j.URL)
 	photos := instagram && instagramAllowsPhotos(source)
-	key := "media-v4:" + normalize(j.URL)
-	if instagram {
-		// Instagram results may contain photos, so they use a separate
-		// namespace from the video-only entries cached before photo support.
-		key = "media-v5:" + normalize(source)
-	}
-	if items, _ := c.getMedia(key); len(items) > 0 {
-		if err := a.sendCached(ctx, j, items); err == nil {
+	// v6 entries carry the post caption. Older namespaces (v4 video-only, v5
+	// Instagram) were cached without one and are deliberately not reused.
+	key := "media-v6:" + normalize(source)
+	if items, caption, _ := c.getMedia(key); len(items) > 0 {
+		if err := a.sendCached(ctx, j, items, caption); err == nil {
 			_ = c.recordOutcome(true, true)
 			return
 		}
@@ -402,7 +400,7 @@ func processJob(ctx context.Context, cfg config, a *api, c *cache, j job) {
 		return
 	}
 	defer os.RemoveAll(dir)
-	items, err := download(dctx, dir, source, photos)
+	items, caption, err := download(dctx, dir, source, photos)
 	if err != nil {
 		slog.Warn("download failed", "error", err, "host", host(j.URL))
 		_ = c.recordOutcome(false, false)
@@ -415,13 +413,13 @@ func processJob(ctx context.Context, cfg config, a *api, c *cache, j job) {
 		_ = c.recordOutcome(false, false)
 		return
 	}
-	sent, err := a.upload(ctx, j, prepared)
+	sent, err := a.upload(ctx, j, prepared, caption)
 	if err != nil {
 		slog.Error("upload failed", "error", err, "host", host(j.URL))
 		_ = c.recordOutcome(false, false)
 		return
 	}
-	_ = c.putMedia(key, sent)
+	_ = c.putMedia(key, sent, caption)
 	_ = c.recordOutcome(true, false)
 	delivered = true
 }
@@ -462,13 +460,19 @@ func prepareMedia(ctx context.Context, items []downloadedMedia) ([]preparedMedia
 	return prepared, nil
 }
 
-// download fetches every planned item of raw into dir. Photo items are only
-// planned when photos is true (Instagram); otherwise behaviour is video-only.
-func download(ctx context.Context, dir, raw string, photos bool) ([]downloadedMedia, error) {
-	plans, err := chooseFormats(ctx, raw, photos)
+// download fetches every planned item of raw into dir and returns them with
+// the post's caption. Photo items are only planned when photos is true
+// (Instagram); otherwise behaviour is video-only.
+func download(ctx context.Context, dir, raw string, photos bool) ([]downloadedMedia, string, error) {
+	plans, caption, err := chooseFormats(ctx, raw, photos)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
+	items, err := downloadPlans(ctx, dir, raw, plans)
+	return items, caption, err
+}
+
+func downloadPlans(ctx context.Context, dir, raw string, plans []downloadPlan) ([]downloadedMedia, error) {
 	items := make([]downloadedMedia, 0, len(plans))
 	for i, plan := range plans {
 		itemDir := dir
@@ -508,7 +512,7 @@ func download(ctx context.Context, dir, raw string, photos bool) ([]downloadedMe
 	return items, nil
 }
 
-func chooseFormats(ctx context.Context, raw string, photos bool) ([]downloadPlan, error) {
+func chooseFormats(ctx context.Context, raw string, photos bool) ([]downloadPlan, string, error) {
 	args := []string{"--dump-single-json", "--skip-download", "--no-playlist", "--playlist-end", strconv.Itoa(maxAlbumItems), "--no-warnings"}
 	if photos {
 		// Without this, yt-dlp aborts on Instagram photo posts and carousel
@@ -519,9 +523,13 @@ func chooseFormats(ctx context.Context, raw string, photos bool) ([]downloadPlan
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("metadata: %w: %.300s", err, stderr.String())
+		return nil, "", fmt.Errorf("metadata: %w: %.300s", err, stderr.String())
 	}
-	return plansFromMetadata(stdout.Bytes(), photos)
+	plans, err := plansFromMetadata(stdout.Bytes(), photos)
+	if err != nil {
+		return nil, "", err
+	}
+	return plans, captionFromMetadata(stdout.Bytes()), nil
 }
 
 // plansFromMetadata plans up to maxAlbumItems items in source order. When
@@ -985,21 +993,43 @@ func (c *cache) put(k, v string) error {
 	return c.db.Update(func(tx *bolt.Tx) error { return tx.Bucket([]byte("files")).Put([]byte(k), []byte(v)) })
 }
 
-// getMedia decodes a cached entry. Legacy values are a bare file_id (one
-// video) or a JSON string array (a video album); typed values are a JSON array
-// of cachedMedia.
-func (c *cache) getMedia(k string) ([]cachedMedia, error) {
-	raw, err := c.get(k)
-	if err != nil || raw == "" {
-		return nil, err
-	}
-	return decodeCachedMedia(raw)
+// cachedEntry is a captioned cache value.
+type cachedEntry struct {
+	Caption string        `json:"caption"`
+	Items   []cachedMedia `json:"items"`
 }
 
-func (c *cache) putMedia(k string, items []cachedMedia) error {
+// getMedia decodes a cached entry and its caption. Uncaptioned values are a
+// bare file_id (one video), a JSON string array (a video album) or a JSON
+// array of cachedMedia; captioned values are a cachedEntry object.
+func (c *cache) getMedia(k string) ([]cachedMedia, string, error) {
+	raw, err := c.get(k)
+	if err != nil || raw == "" {
+		return nil, "", err
+	}
+	if strings.HasPrefix(raw, "{") {
+		var entry cachedEntry
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil {
+			return nil, "", err
+		}
+		items, err := validCachedMedia(entry.Items)
+		return items, entry.Caption, err
+	}
+	items, err := decodeCachedMedia(raw)
+	return items, "", err
+}
+
+func (c *cache) putMedia(k string, items []cachedMedia, caption string) error {
 	raw, err := encodeCachedMedia(items)
 	if err != nil {
 		return err
+	}
+	if caption != "" {
+		b, err := json.Marshal(cachedEntry{Caption: caption, Items: items})
+		if err != nil {
+			return err
+		}
+		raw = string(b)
 	}
 	return c.put(k, raw)
 }
@@ -1019,6 +1049,13 @@ func decodeCachedMedia(raw string) ([]cachedMedia, error) {
 	var items []cachedMedia
 	if err := json.Unmarshal([]byte(raw), &items); err != nil {
 		return nil, err
+	}
+	return validCachedMedia(items)
+}
+
+func validCachedMedia(items []cachedMedia) ([]cachedMedia, error) {
+	if len(items) == 0 {
+		return nil, errors.New("empty cached media entry")
 	}
 	for _, item := range items {
 		if item.FileID == "" || (item.Type != kindVideo && item.Type != kindPhoto && item.Type != kindDocument) {
@@ -1117,18 +1154,25 @@ func (a *api) clearReactionAfter(ctx context.Context, chatID, messageID int64, d
 	_ = a.setMessageReaction(clearCtx, chatID, messageID, "")
 }
 
-func (a *api) sendCached(ctx context.Context, j job, items []cachedMedia) error {
+func (a *api) sendCached(ctx context.Context, j job, items []cachedMedia, caption string) error {
 	reply := map[string]any{"message_id": j.MessageID}
 	if len(items) == 1 {
 		item := items[0]
 		payload := map[string]any{"chat_id": j.ChatID, "reply_parameters": reply, string(item.Type): item.FileID}
+		if caption != "" {
+			payload["caption"] = caption
+		}
 		return a.call(ctx, sendMethod(item.Type), payload, nil)
 	}
 	media := make([]map[string]any, 0, len(items))
-	for _, item := range items {
+	for i, item := range items {
 		entry := map[string]any{"type": string(item.Type), "media": item.FileID}
 		if item.Type == kindVideo {
 			entry["supports_streaming"] = true
+		}
+		// Telegram shows the first item's caption as the album caption.
+		if i == 0 && caption != "" {
+			entry["caption"] = caption
 		}
 		media = append(media, entry)
 	}
@@ -1166,18 +1210,18 @@ func sentFileID(sent sentMessage, kind mediaKind) (string, bool) {
 	return "", false
 }
 
-func (a *api) upload(ctx context.Context, j job, items []preparedMedia) ([]cachedMedia, error) {
+func (a *api) upload(ctx context.Context, j job, items []preparedMedia, caption string) ([]cachedMedia, error) {
 	if len(items) == 1 {
-		id, err := a.uploadOne(ctx, j, items[0])
+		id, err := a.uploadOne(ctx, j, items[0], caption)
 		if err != nil {
 			return nil, err
 		}
 		return []cachedMedia{{Type: items[0].Kind, FileID: id}}, nil
 	}
-	return a.uploadAlbum(ctx, j, items)
+	return a.uploadAlbum(ctx, j, items, caption)
 }
 
-func (a *api) uploadOne(ctx context.Context, j job, item preparedMedia) (string, error) {
+func (a *api) uploadOne(ctx context.Context, j job, item preparedMedia, caption string) (string, error) {
 	f, e := os.Open(item.Path)
 	if e != nil {
 		return "", e
@@ -1187,6 +1231,9 @@ func (a *api) uploadOne(ctx context.Context, j job, item preparedMedia) (string,
 	w := multipart.NewWriter(&b)
 	_ = w.WriteField("chat_id", strconv.FormatInt(j.ChatID, 10))
 	_ = w.WriteField("reply_parameters", fmt.Sprintf(`{"message_id":%d}`, j.MessageID))
+	if caption != "" {
+		_ = w.WriteField("caption", caption)
+	}
 	if item.Kind == kindVideo {
 		_ = w.WriteField("width", strconv.Itoa(item.Meta.Width))
 		_ = w.WriteField("height", strconv.Itoa(item.Meta.Height))
@@ -1230,7 +1277,7 @@ func (a *api) uploadOne(ctx context.Context, j job, item preparedMedia) (string,
 	return id, nil
 }
 
-func (a *api) uploadAlbum(ctx context.Context, j job, items []preparedMedia) ([]cachedMedia, error) {
+func (a *api) uploadAlbum(ctx context.Context, j job, items []preparedMedia, caption string) ([]cachedMedia, error) {
 	if len(items) < 2 || len(items) > maxAlbumItems {
 		return nil, fmt.Errorf("invalid album size %d", len(items))
 	}
@@ -1251,6 +1298,10 @@ func (a *api) uploadAlbum(ctx context.Context, j job, items []preparedMedia) ([]
 		case kindPhoto:
 		default:
 			return nil, fmt.Errorf("album item %d has unsupported type %s", i+1, item.Kind)
+		}
+		// Telegram shows the first item's caption as the album caption.
+		if i == 0 && caption != "" {
+			entry["caption"] = caption
 		}
 		media = append(media, entry)
 		f, err := os.Open(item.Path)

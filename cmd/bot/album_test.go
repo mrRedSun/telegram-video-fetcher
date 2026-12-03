@@ -45,7 +45,7 @@ func TestUploadAlbumUsesOneOrderedMediaGroup(t *testing.T) {
 		videos[i] = preparedMedia{Kind: kindVideo, Path: path, Meta: videoMeta{Width: 1920, Height: 1080, Duration: 6}}
 	}
 	a := &api{base: server.URL, client: server.Client()}
-	ids, err := a.uploadAlbum(t.Context(), job{ChatID: 1, MessageID: 2}, videos)
+	ids, err := a.uploadAlbum(t.Context(), job{ChatID: 1, MessageID: 2}, videos, "")
 	if err != nil {
 		t.Fatal(err)
 	}
